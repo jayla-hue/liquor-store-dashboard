@@ -652,7 +652,7 @@ def render_report_archive():
     st.subheader("Report Archive")
     st.caption("Previously saved reports and supporting POS documents")
     root = APP_ROOT / 'report_archive'
-    kind = st.segmented_control('Report type', ['All', 'Quarterly', 'Monthly', 'Weekly'], default='All', key='archive_kind') or 'All'
+    kind = st.segmented_control('Report type', ['All', 'Weekly', 'Monthly', 'Quarterly', 'Annual'], default='All', key='archive_kind') or 'All'
     entries = {}
 
     def add(category, year, role, path, relative_name=None):
@@ -678,7 +678,7 @@ def render_report_archive():
                 add('monthly', folder.name, 'source', path)
             for path in (folder/'sundays').glob('*.pdf'):
                 add('monthly', folder.name, 'source', path, 'sundays/'+path.name.lower())
-    for category in ['quarterly', 'monthly', 'weekly']:
+    for category in ['annual', 'quarterly', 'monthly', 'weekly']:
         for folder in (root/category).glob('*'):
             if not folder.is_dir() or not folder.name.isdigit():
                 continue
@@ -708,6 +708,189 @@ def render_report_archive():
     with st.expander('Archive instructions', expanded=False):
         st.caption('Save approved reports under report_archive/<type>/<year>/reports/. Store original POS PDFs under source/ (monthly Sunday PDFs under source/sundays/). Legacy folders remain readable during migration. Use private, access-controlled storage only. Downloads do not automatically save snapshots.')
 
+# -------------------------------------------------------------
+# Annual reporting: matched Sunday-ending weeks, no duplicate source storage.
+# -------------------------------------------------------------
+def annual_model(frame, year, normalize_sales, today):
+    norm=lambda x: re.sub(r'[^a-zA-Z0-9]', '', str(x)).lower()
+    def series(f, aliases, prefix=None):
+        col=next((c for a in aliases for c in f.columns if norm(c)==norm(a)),None)
+        if col is None and prefix:
+            matches=[c for c in f.columns if norm(c).startswith(prefix)]
+            if len(matches)==1: col=matches[0]
+        return f[col].map(weekly_number).astype(float) if col is not None else pd.Series(float('nan'),index=f.index)
+    def fields(f):
+        inside=series(f,['Weekly Inside sales w/o lottery','INSIDE SALES'])
+        shipping=series(f,['Total Shipping Sales'])
+        labor=series(f,['Total Labor Under','Total Labor'])
+        store=series(f,['Store Payroll 100hrs $2100','Store Payroll 110hrs','Store Payroll 110hrs $2310'], 'storepayroll')
+        fallback=store+series(f,['Shipping Payroll'])
+        labor=labor.where(labor.notna() & (labor!=0),fallback.combine_first(labor))
+        return pd.DataFrame(dict(inside=inside,shipping=shipping,gross=inside+shipping,labor=labor,vape=series(f,['VAPE SALES']),hours=series(f,['Labor Hours Total'])),index=f.index)
+    def metrics(f):
+        values=fields(f)
+        return {k:float(v.sum()) if len(v) and v.notna().all() else None for k,v in values.items()}
+    f=frame.copy(); f['Date']=f['Date'].dt.normalize()
+    f=f[f.Date<=today]
+    activity=fields(f)[['inside','shipping','labor','vape','hours']]
+    f=f[activity.fillna(0).ne(0).any(axis=1)]
+    result=[]; checks=[]
+    for q in range(1,5):
+        def select(y):
+            start=pd.Timestamp(y,3*q-2,1); end=start+pd.DateOffset(months=3)
+            expected=pd.date_range(start,end-pd.Timedelta(days=1),freq='W-SUN')
+            part=f[(f.Date>=start)&(f.Date<end)].copy()
+            return part,expected
+        a,ea=select(year); b,eb=select(year-1)
+        if ea.empty or ea[0]>today: continue
+        # Compare the same ordinal Sunday slots within each quarter.
+        n=min(len(ea[ea<=today]),len(eb))
+        da,db=ea[:n],eb[:n]
+        a=a[a.Date.isin(da)]; b=b[b.Date.isin(db)]
+        complete=(len(a)==len(b)==n and not a.Date.duplicated().any() and not b.Date.duplicated().any())
+        checks.append((complete,f'Q{q}: {len(a)} current / {len(b)} prior / {n} expected weeks'))
+        x,y=metrics(a),metrics(b)
+        # Match actual available slots; never compare an unmatched week or duplicate.
+        valid_a=set(a.Date)-set(a.loc[a.Date.duplicated(keep=False),'Date'])
+        valid_b=set(b.Date)-set(b.loc[b.Date.duplicated(keep=False),'Date'])
+        pairs=[(d,e) for d,e in zip(da,db) if d in valid_a and e in valid_b]
+        da=[d for d,e in pairs]; db=[e for d,e in pairs]
+        a=a[a.Date.isin(da)]; b=b[b.Date.isin(db)]
+        x,y=metrics(a),metrics(b)
+        for label,part in [(year,a),(year-1,b)]:
+            for key,values in fields(part).items():
+                if key=='gross': continue
+                missing=int(values.isna().sum())
+                checks.append((bool(len(values)) and missing==0,f'Q{q} {label}: {key} — {missing} missing/invalid of {len(values)} matched weeks'))
+        x['adjusted'],y['adjusted']=x['inside'],y['inside']
+        adjusted_ok=bool(pairs)
+        if normalize_sales and year==2026:
+            path=first_archive_file([APP_ROOT/'report_archive'/'quarterly'/str(year)/'source'/f'{year}_Q{q}.pdf',APP_ROOT/'report_archive'/'quarterly'/str(year)/'source'/f'{year}_q{q}.pdf',APP_ROOT/'pdf_archive'/f'{year}_Q{q}.pdf',APP_ROOT/'sundays'/f'{year}_Q{q}.pdf',APP_ROOT/f'{year}_Q{q}.pdf',APP_ROOT/f'{year}_q{q}.pdf',APP_ROOT/'pdf_archive'/f'{year}_q{q}.pdf'])
+            try:
+                sun=parse_sundays_from_pdf_bytes(path.read_bytes()) if path else pd.DataFrame()
+                if not sun.empty:
+                    sun['Date']=pd.to_datetime(sun.Date).dt.normalize(); sun=sun[sun.Date.isin(da)]
+                adjusted_ok=bool(pairs) and not sun.empty and set(sun.Date)==set(da) and (sun.Gross_Total>=sun.Vape_Sales).all() and (sun.Vape_Sales>=0).all()
+                if adjusted_ok and x['inside'] is not None and y['inside'] is not None:
+                    if q<=2 and x['vape'] is not None and y['vape'] is not None:
+                        x['adjusted']=x['inside']-x['vape']-float(sun.Net_Alcohol.sum()); y['adjusted']=y['inside']-y['vape']
+                    elif q>2: x['adjusted']=x['inside']-float(sun.Gross_Total.sum())
+                    else: adjusted_ok=False
+                else: adjusted_ok=False
+            except Exception: adjusted_ok=False
+            if not adjusted_ok: x['adjusted']=y['adjusted']=None
+            checks.append((adjusted_ok,f'Q{q}: Sunday adjustment coverage'))
+        for m in (x,y): m['rate']=m['labor']/m['gross'] if m['labor'] is not None and m['gross'] else None
+        # Bonus thresholds are identical to existing quarterly engine; only full 13-week quarters qualify for this summary.
+        bonus=None
+        if complete and adjusted_ok and n==13 and len(ea)==len(eb)==13 and x['adjusted'] is not None and y['adjusted'] and x['rate'] is not None and x['labor']>0:
+            growth=(x['adjusted']/y['adjusted']-1)*100
+            bonus=next((v for t,v in [(25,2500),(20,2000),(15,1500),(8,1000),(6,750),(4,500)] if growth>=t),0)+next((v for t,v in [(8,1000),(9,750),(11,500)] if x['rate']*100<=t),0)
+        result.append((f'Q{q}',x,y,bonus,len(pairs)))
+    return result,checks
+
+
+def render_annual_report(frame):
+    from zoneinfo import ZoneInfo
+    today=pd.Timestamp(datetime.now(ZoneInfo('America/New_York')).date())
+    st.subheader('Annual Business Performance Review')
+    years=sorted({int(y) for y in frame.Date.dt.year if y<=today.year},reverse=True)
+    if not years: st.info('No annual records available.'); return
+    left,right=st.columns(2)
+    year=left.selectbox('Reporting year',years,key='annual_year')
+    adjusted=right.toggle('Apples-to-Apples',value=year==2026,disabled=year!=2026,key='annual_adjust') and year==2026
+    st.caption(f'{year} vs {year-1} · matched Sunday-ending reporting weeks · through {today:%b %d, %Y}' if year==today.year else f'{year} vs {year-1} · matched Sunday-ending reporting weeks')
+    rows,checks=annual_model(frame,year,adjusted,today)
+    show_data_health(checks,'Annual data health')
+    if not rows: st.info('No comparable periods available.'); return
+    if any(not ok for ok,_ in checks): st.caption('Results use matched available reporting weeks. Some metrics or adjustments may be unavailable; see Data Health.')
+    def total(side,key):
+        vals=[r[side][key] for r in rows if r[4]>0]
+        if not vals: return None
+        return sum(vals) if all(v is not None for v in vals) else None
+    def rate(side):
+        g,l=total(side,'gross'),total(side,'labor')
+        return l/g if g and l is not None else None
+    def fmt(v,pct=False): return 'Unavailable' if v is None else f'{v:.2%}' if pct else f'${v:,.2f}'
+    def delta(a,b,pct=False): return None if a is None or b is None or (not pct and not b) else f'{(a-b)*100:+.2f} pp' if pct else f'{a/b-1:+.2%} YoY'
+    cols=st.columns(4)
+    for c,(label,key) in zip(cols,[('Total Business Revenue','gross'),('Comparable Store Sales' if adjusted else 'Reported Store Sales','adjusted'),('Total Labor Cost','labor'),('Labor Cost as % of Revenue','rate')]):
+        a,b=(rate(1),rate(2)) if key=='rate' else (total(1,key),total(2,key))
+        c.metric(label,fmt(a,key=='rate'),delta(a,b,key=='rate'),delta_color='inverse' if key in ('labor','rate') else 'normal')
+    st.caption('Revenue = inside sales excluding lottery + shipping. Labor cost is not total operating expense. Figures cover matched reporting weeks only.')
+    cy,py=str(year),str(year-1)
+    options={'Total Business Revenue':'gross','Reported Store Sales':'inside','Shipping Revenue':'shipping','Labor Cost':'labor'}
+    st.markdown('#### Business Performance by Quarter')
+    choice=st.selectbox('Performance measure',list(options),key='annual_performance_measure')
+    k=options[choice]
+    table=pd.DataFrame([{'Quarter':q,cy:x[k],py:y[k],'YoY':x[k]/y[k]-1 if x[k] is not None and y[k] else None,'Matched weeks':n} for q,x,y,_,n in rows])
+    if table[[cy,py]].notna().any().any():
+        # Group years side by side instead of stacking their revenue.
+        import altair as alt
+        chart_data = table.melt(id_vars=['Quarter'], value_vars=[cy, py],
+                                var_name='Year', value_name='Amount').dropna(subset=['Amount'])
+        chart = alt.Chart(chart_data).mark_bar(cornerRadiusTopLeft=3, cornerRadiusTopRight=3).encode(
+            x=alt.X('Quarter:N', sort=['Q1','Q2','Q3','Q4'], title=None,
+                    axis=alt.Axis(labelAngle=0, labelPadding=10)),
+            xOffset=alt.XOffset('Year:N', sort=[cy, py]),
+            y=alt.Y('Amount:Q', title=None, axis=alt.Axis(format='$.3~s', tickCount=5)),
+            color=alt.Color('Year:N', scale=alt.Scale(domain=[cy, py], range=['#4f46e5','#94a3b8']),
+                            legend=alt.Legend(title=None, orient='top', direction='horizontal', symbolType='circle')),
+            tooltip=[alt.Tooltip('Quarter:N'), alt.Tooltip('Year:N'),
+                     alt.Tooltip('Amount:Q', title=choice, format='$,.2f')]
+        ).properties(height=320)
+        st.altair_chart(chart, use_container_width=True)
+    st.dataframe(table.style.format({cy:'${:,.2f}',py:'${:,.2f}','YoY':'{:+.2%}'},na_rep='—'),hide_index=True)
+    # Revenue components are mutually exclusive; vape is a subset of store sales.
+    def nonvape(side):
+        i,v=total(side,'inside'),total(side,'vape')
+        return i-v if i is not None and v is not None and 0<=v<=i else None
+    revenue=pd.DataFrame([{'Revenue source':label,cy:a,py:b,'Current share':a/total(1,'gross') if a is not None and total(1,'gross') else None,'Prior share':b/total(2,'gross') if b is not None and total(2,'gross') else None} for label,a,b in [('Non-vape store sales',nonvape(1),nonvape(2)),('Vape sales',total(1,'vape'),total(2,'vape')),('Shipping revenue',total(1,'shipping'),total(2,'shipping'))]])
+    details=pd.DataFrame([{'Metric':label,cy:a,py:b,'Change':(a-b) if a is not None and b is not None else None,'YoY':a/b-1 if a is not None and b else None,'Unit':unit} for label,a,b,unit in [('Total business revenue',total(1,'gross'),total(2,'gross'),'USD'),('Reported store sales',total(1,'inside'),total(2,'inside'),'USD'),('Comparable store sales',total(1,'adjusted'),total(2,'adjusted'),'USD'),('Shipping revenue',total(1,'shipping'),total(2,'shipping'),'USD'),('Vape sales',total(1,'vape'),total(2,'vape'),'USD'),('Total labor cost',total(1,'labor'),total(2,'labor'),'USD'),('Labor hours',total(1,'hours'),total(2,'hours'),'Hours'),('Labor cost as % of revenue',rate(1),rate(2),'Rate')]])
+    with st.expander('Revenue Mix & Business Growth'):
+        st.dataframe(revenue.style.format({cy:'${:,.2f}',py:'${:,.2f}','Current share':'{:.2%}','Prior share':'{:.2%}'},na_rep='—'),hide_index=True)
+        st.caption('Reported revenue mix before comparison adjustments. Non-vape sales are not necessarily exclusively alcohol.')
+    with st.expander('Financial Performance & Labor Efficiency'):
+        display=details.copy().astype(object)
+        for idx,r in details.iterrows():
+            for col in [cy,py,'Change','YoY']:
+                v=r[col]
+                display.loc[idx,col]='—' if pd.isna(v) else (f'{v:+.2%}' if col=='YoY' else f'{v*100:+.2f} pp' if r.Unit=='Rate' and col=='Change' else f'{v:.2%}' if r.Unit=='Rate' else f'{v:,.2f}' if r.Unit=='Hours' else f'${v:,.2f}')
+        st.dataframe(display.drop(columns='Unit'),hide_index=True)
+    bonuses=pd.DataFrame([{'Quarter':q,'Calculated bonus':b,'Status':'Not finalized / unavailable' if b is None else 'Calculated — not confirmed payout'} for q,_,_,b,_ in rows])
+    with st.expander('Quarterly Bonus Qualification'):
+        st.dataframe(bonuses.style.format({'Calculated bonus':'${:,.2f}'},na_rep='—'),hide_index=True)
+        st.caption('Calculated amounts only, not confirmed payouts. Incomplete or non-13-week quarters are excluded.')
+    # Export a stable executive report independent of the chart selection.
+    quarterly=pd.DataFrame([{'Quarter':q,cy:x['gross'],py:y['gross'],'YoY':x['gross']/y['gross']-1 if x['gross'] is not None and y['gross'] else None,'Matched weeks':n} for q,x,y,_,n in rows])
+    buf=io.BytesIO()
+    with pd.ExcelWriter(buf,engine='openpyxl') as writer:
+        for name,data in [('Executive Overview',details.drop(columns='Unit')),('Quarterly Revenue',quarterly),('Revenue Mix',revenue),('Bonus Qualification',bonuses),('Data Health',pd.DataFrame(checks,columns=['Passed','Check']))]:
+            data.to_excel(writer,sheet_name=name,index=False)
+            ws=writer.sheets[name]; ws.freeze_panes='B2'; ws.sheet_view.showGridLines=False
+            for cell in ws[1]: cell.fill=PatternFill('solid',fgColor='194863'); cell.font=Font(bold=True,color='FFFFFF')
+            for cells in ws.iter_rows(min_row=2):
+                for cell in cells:
+                    cell.fill=PatternFill('solid',fgColor='F3F7FA' if cell.row%2==0 else 'FFFFFF')
+                if name=='Executive Overview':
+                    unit=details.iloc[cells[0].row-2]['Unit']
+                    for cell in cells[1:4]: cell.number_format='0.00%' if unit=='Rate' else '#,##0.00' if unit=='Hours' else '$#,##0.00;($#,##0.00)'
+                    cells[4].number_format='+0.00%;-0.00%;0.00%'
+                elif name in ('Quarterly Revenue','Revenue Mix'):
+                    cells[1].number_format=cells[2].number_format='$#,##0.00'; cells[3].number_format='0.00%'
+                    if name=='Revenue Mix': cells[4].number_format='0.00%'
+                elif name=='Bonus Qualification': cells[1].number_format='$#,##0.00'
+                if name in ('Executive Overview','Quarterly Revenue'):
+                    cell=cells[4] if name=='Executive Overview' else cells[3]
+                    if isinstance(cell.value,(int,float)) and cell.value!=0:
+                        lower=name=='Executive Overview' and cells[0].value in ('Total labor cost','Labor hours','Labor cost as % of revenue')
+                        cell.font=Font(bold=True,color='17643A' if (cell.value<0 if lower else cell.value>0) else 'A12626')
+            for col in ws.columns: ws.column_dimensions[get_column_letter(col[0].column)].width=min(75,max(22,max(len(str(c.value or '')) for c in col)+3))
+        writer.sheets['Executive Overview'].append(['Comparison adjustments','ON' if adjusted else 'OFF'])
+        writer.sheets['Executive Overview'].append(['Scope','Matched reporting weeks; not a profit and loss statement.'])
+    st.download_button('Download Annual Business Performance Report (.xlsx)',buf.getvalue(),f'{year}_Annual_Business_Performance.xlsx',mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+
+
 # Monthly mode runs independently of the weekly Google Sheet connection.
 st.markdown("""
 <div class="header-box">
@@ -717,9 +900,9 @@ st.markdown("""
 </div>
 """, unsafe_allow_html=True)
 report_mode = st.segmented_control(
-    "Reporting Period", ["Quarterly", "Monthly", "Weekly", "Archive"],
-    default="Quarterly", selection_mode="single", key="reporting_period"
-) or "Quarterly"
+    "Reporting Period", ["Weekly", "Monthly", "Quarterly", "Annual", "Archive"],
+    default="Weekly", selection_mode="single", key="reporting_period"
+) or "Weekly"
 if report_mode == 'Archive':
     render_report_archive()
     st.stop()
@@ -763,6 +946,10 @@ else:
 
 if df_kpi is None or df_kpi.empty:
     st.error("Cannot access Google Sheet. Please check link permissions or upload a backup CSV.")
+    st.stop()
+
+if report_mode == 'Annual':
+    render_annual_report(df_kpi)
     st.stop()
 
 if report_mode == 'Weekly':
