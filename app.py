@@ -247,9 +247,17 @@ def render_monthly_report():
     import calendar
     from datetime import date
     from pathlib import Path
-    st.title('Monthly Liquor Store Sales')
+    st.subheader('Monthly Liquor Store Sales')
     year=2026  # Existing approved comparison; prior-year Sundays assumed closed.
-    month=st.selectbox('Month (2026)',range(1,13),index=10,format_func=lambda m:calendar.month_name[m])
+    # Match the existing Quarterly reporting filters and native toggle.
+    with st.container(border=True):
+        st.markdown("**Reporting filters**")
+        left, right = st.columns([3, 1])
+        with left:
+            month=st.selectbox('Month (2026)',range(1,13),index=10,format_func=lambda m:calendar.month_name[m])
+        with right:
+            adjusted=st.toggle('Apples-to-Apples', value=True, key='monthly_adjust')
+        st.caption(f'{calendar.month_name[month]} {year} · Comparing with {calendar.month_name[month]} {year-1}')
     prior=year-1
     next_month=month%12+1
     next_year=prior+(month==12)
@@ -273,40 +281,40 @@ def render_monthly_report():
         curr=load(year,month,f'{new} POS PDF')
         prev=load(prior,month,f'{old} POS PDF')
         ref=load(next_year,next_month,f'{future} reference PDF')
-        uploads=st.sidebar.file_uploader('Current month Sunday POS PDFs',type=['pdf'],accept_multiple_files=True,key=f'sundays_{year}_{month}')
-        expected={date(year,month,d) for d in range(1,calendar.monthrange(year,month)[1]+1) if date(year,month,d).weekday()==6}
-        sunday_dirs=[legacy_root/str(year)/'sundays', archive_root/str(year)/'source'/'sundays']
         sources={}
-        # New archive takes precedence for each Sunday; never sum duplicates.
-        sunday_files={p.name:p for folder in sunday_dirs for p in sorted(folder.glob(f'{year}_{month:02d}_*.pdf'))}
-        for path in sorted(sunday_files.values()):
-            day=datetime.strptime(path.stem,'%Y_%m_%d').date()
-            if day not in expected: raise ValueError(f'Unexpected archived Sunday: {day}')
-            sources[day]=path.read_bytes()
-        # Display Sunday archive status in the sidebar only.
-        if sources:
-            st.sidebar.success(f'Archived: {len(sources)} Sunday PDFs')
-        else:
-            st.sidebar.warning('Sunday archive missing')
-        seen=set()
-        for upload in uploads or []:
-            data=upload.getvalue()
-            text=pypdf.PdfReader(io.BytesIO(data)).pages[0].extract_text() or ''
-            match=re.search(r'Date\s*(\d{1,2}/\d{1,2}/\d{4})',text)
-            if not match: raise ValueError('Sunday date missing')
-            day=datetime.strptime(match.group(1),'%m/%d/%Y').date()
-            if day not in expected or day in seen: raise ValueError(f'Unexpected or duplicate Sunday: {day}')
-            seen.add(day); sources[day]=data
-        if uploads: st.sidebar.info('Manual Sunday uploads (not saved)')
-        show_data_health([(curr is not None, f'{new} POS report available'), (prev is not None, f'{old} POS report available'), (ref is not None, f'{future} reference report available'), (set(sources)==expected, f'{len(sources)} of {len(expected)} Sunday reports available')], 'Monthly source health')
+        expected=set()
+        if adjusted:
+            uploads=st.sidebar.file_uploader('Current month Sunday POS PDFs',type=['pdf'],accept_multiple_files=True,key=f'sundays_{year}_{month}')
+            expected={date(year,month,d) for d in range(1,calendar.monthrange(year,month)[1]+1) if date(year,month,d).weekday()==6}
+            sunday_dirs=[legacy_root/str(year)/'sundays', archive_root/str(year)/'source'/'sundays']
+            sources={}
+            # New archive takes precedence for each Sunday; never sum duplicates.
+            sunday_files={p.name:p for folder in sunday_dirs for p in sorted(folder.glob(f'{year}_{month:02d}_*.pdf'))}
+            for path in sorted(sunday_files.values()):
+                day=datetime.strptime(path.stem,'%Y_%m_%d').date()
+                if day not in expected: raise ValueError(f'Unexpected archived Sunday: {day}')
+                sources[day]=path.read_bytes()
+            # Display Sunday archive status in the sidebar only.
+            if sources:
+                st.sidebar.success(f'Archived: {len(sources)} Sunday PDFs')
+            else:
+                st.sidebar.warning('Sunday archive missing')
+            seen=set()
+            for upload in uploads or []:
+                data=upload.getvalue()
+                text=pypdf.PdfReader(io.BytesIO(data)).pages[0].extract_text() or ''
+                match=re.search(r'Date\s*(\d{1,2}/\d{1,2}/\d{4})',text)
+                if not match: raise ValueError('Sunday date missing')
+                day=datetime.strptime(match.group(1),'%m/%d/%Y').date()
+                if day not in expected or day in seen: raise ValueError(f'Unexpected or duplicate Sunday: {day}')
+                seen.add(day); sources[day]=data
+            if uploads: st.sidebar.info('Manual Sunday uploads (not saved)')
+        show_data_health([(curr is not None, f'{new} POS report available'), (prev is not None, f'{old} POS report available'), (ref is not None, f'{future} reference report available'), (set(sources)==expected, f'{len(sources)} of {len(expected)} Sunday reports available' if adjusted else 'Sunday adjustments disabled')], 'Monthly source health')
         if any(x is None for x in (curr,prev,ref)) or set(sources)!=expected:
             st.info(f'Monthly archive incomplete. Expected {len(expected)} Sunday reports.'); return
         curr_s=[(day,parse_monthly_pos(data,day,day)) for day,data in sorted(sources.items())]
         prev_s=[]
         rows=monthly_rows(curr,prev,[r for _,r in curr_s])
-        cols=st.columns(3)
-        for col,idx in zip(cols,[0,2,5]):
-            n,p,c=rows[idx]; col.metric(n,safe_currency(c),f'{(c-p)/p:+.2%} YoY' if p else None)
         # Sunday vape is added back after subtracting both gross Sundays and full-month vape.
         def values(p,s):
             g,v = p['Gross'],p['Vape']
@@ -314,11 +322,27 @@ def render_monthly_report():
             if not (0 <= sv <= sg <= g and sv <= v <= g): raise ValueError('Sunday or vape totals exceed monthly totals.')
             return [g,-sg,g-sg,-v,sv,g-sg-v+sv]
         p,c = values(prev,prev_s),values(curr,curr_s)
+        # Monthly scorecard: presentation only; reuse the approved POS reconciliation.
+        with st.container(border=True):
+            st.subheader('Apples-to-Apples Monthly Scorecard')
+            st.caption(f'{new} vs {old} · ' + ('ON · Monday–Saturday comparison · prior-year Sundays assumed closed' if adjusted else 'OFF · full-month reported sales'))
+            cols = st.columns(4)
+            for col, idx, label in zip(cols, [0, 1, 2, 5], [
+                'Reported Store Sales', 'Sunday Sales Deduction',
+                'Comparable Sales (Mon–Sat)' if adjusted else 'Full-month Sales', 'Core Sales (Mon–Sat, No Vape)' if adjusted else 'Full-month Non-vape Sales'
+            ]):
+                _, previous, current = rows[idx]
+                change = f'{(current-previous)/previous:+.2%} YoY' if previous and idx != 1 else None
+                col.metric(label, safe_currency(current), change)
+            st.caption('Comparable sales include vape. Core sales exclude vape separately, with Sunday vape added back to avoid double counting.' if adjusted else 'No Sunday deductions applied. Non-vape sales exclude full-month vape sales.')
         def row(name,a,b,share=False):
             return (name,a,b,b-a,None if share or not a else (b-a)/abs(a))
         names = ['Total store sales (reported)','Less: Sunday sales','Adjusted total (Mon–Sat, incl. vape)','Less: Vape sales (all month)','Add: Sunday vape overlap','Adjusted non-vape sales (Mon–Sat)']
         sections = [(f'{old} vs {new} Sales Comparison',['Description',old,new,'Variance ($)','Variance (%)'],[row(n,x,y) for n,x,y in zip(names,p,c)]),
             ('Performance Breakdown — Monday–Saturday',['Metric',old,new,'Variance ($)','Variance (%)'],[row('Non-vape sales (core proxy)',p[5],c[5]),row('Vape sales',-p[3]-p[4],-c[3]-c[4]),row('Total adjusted sales',p[2],c[2])])]
+        if not adjusted:
+            sections = [(f'{old} vs {new} Sales Comparison',['Description',old,new,'Variance ($)','Variance (%)'],[row('Total store sales (reported)',p[0],c[0]),row('Less: Vape sales (all month)',p[3],c[3]),row('Full-month non-vape sales',p[5],c[5])]),
+                ('Performance Breakdown — Full Month',['Metric',old,new,'Variance ($)','Variance (%)'],[row('Non-vape sales (core proxy)',p[5],c[5]),row('Vape sales',-p[3],-c[3]),row('Total reported sales',p[0],c[0])])]
         for title,s in [(new,curr_s),(old,prev_s)]:
             if not s: continue
             rows = [(d.strftime('%m/%d/%Y'),-r['Gross'],r['Vape'],-r['Non-vape'],None) for d,r in s]
@@ -369,7 +393,7 @@ def render_monthly_report():
             ws.append([None])
         note='Non-vape sales are a core-business proxy, not exclusively alcohol. Historical sales are a reference, not a forecast.'
         st.caption(note)
-        for text in [note, f'{old}: Sundays assumed closed for the 2026 vs 2025 comparison.']:
+        for text in [note, 'Apples-to-Apples: ON — prior-year Sundays assumed closed.' if adjusted else 'Apples-to-Apples: OFF — full-month reported sales.']:
             ws.append([text]); ws.merge_cells(start_row=ws.max_row,start_column=1,end_row=ws.max_row,end_column=5)
             ws.cell(ws.max_row,1).alignment=Alignment(wrap_text=True,vertical='center'); ws.row_dimensions[ws.max_row].height=30
         for col,width in zip('ABCDE',[49,25,25,25,20]): ws.column_dimensions[col].width=width
@@ -378,7 +402,7 @@ def render_monthly_report():
         ws.print_options.horizontalCentered=True
         ws.print_area=f'A1:E{ws.max_row}'
         buf=io.BytesIO(); wb.save(buf)
-        st.download_button('Download Monthly Executive Report (.xlsx)',buf.getvalue(),f'{year}_{month:02d}_Monthly_Report.xlsx')
+        st.download_button('Download Monthly Executive Report (.xlsx)',buf.getvalue(),f'{year}_{month:02d}_Monthly_Report.xlsx' if adjusted else f'{year}_{month:02d}_Monthly_Report_Unadjusted.xlsx')
     except Exception as exc:
         st.error(f'Monthly report could not be generated: {exc}')
 
@@ -517,7 +541,7 @@ def weekly_pdf(weeks,rows,sections,disclosure):
 
 def render_weekly_report(raw):
     import html
-    st.title('Weekly KPI Report')
+    st.subheader('Weekly KPI Report')
     try:
         dates=weekly_model(raw)
         if not dates: raise ValueError('No completed weekly records found.')
@@ -901,8 +925,8 @@ st.markdown("""
 """, unsafe_allow_html=True)
 report_mode = st.segmented_control(
     "Reporting Period", ["Weekly", "Monthly", "Quarterly", "Annual", "Archive"],
-    default="Weekly", selection_mode="single", key="reporting_period"
-) or "Weekly"
+    default="Quarterly", selection_mode="single", key="reporting_period"
+) or "Quarterly"
 if report_mode == 'Archive':
     render_report_archive()
     st.stop()
@@ -1175,12 +1199,39 @@ with tab1:
         return q_series(frame, names).sum(min_count=1)
     def q_fmt(v, money=True):
         return 'Unavailable' if pd.isna(v) else (f'${v:,.2f}' if money else f'{v:,.2f}')
+    # Owner preference: prioritize the comparable sales scorecard.
+    with st.container(border=True):
+        st.subheader('Apples-to-Apples Normalization Scorecard' if apples_to_apples and year == 2026 else 'Reported Store Sales Scorecard')
+        comparable = q_matched and q_adjustment_complete and bool(adjusted_inside_prev)
+        if not comparable:
+            st.caption('Provisional figures — comparison coverage is incomplete or prior sales are unavailable.')
+        # Preserve the five headline metrics from the original owner scorecard.
+        score = st.columns(5)
+        score[0].metric('Gross Inside Sales', q_fmt(gross_inside_curr))
+        score[1].metric('Vape Deductions', q_fmt(-vape_deduction_curr))
+        score[2].metric('Sunday Deductions', q_fmt(-sunday_deduction_to_use), f'{len(df_sundays)} Sundays detected', delta_color='off')
+        score[3].metric('Adjusted Inside Sales' if apples_to_apples and year == 2026 else 'Reported Inside Sales', q_fmt(adjusted_inside_curr))
+        score[4].metric('Normalized YoY' if apples_to_apples and year == 2026 else 'Reported YoY', f'{pct_inside_change:+.2f}%' if comparable else 'Unavailable', f'vs PY: {q_fmt(adjusted_inside_prev)}' if comparable else None, delta_color='off')
+        st.table(pd.DataFrame({
+            'Adjustment': ['Reported inside sales', 'Less: vape', 'Less: Sunday sales', 'Adjusted inside sales'],
+            str(year): [q_fmt(v) for v in (gross_inside_curr, -vape_deduction_curr, -sunday_deduction_to_use, adjusted_inside_curr)],
+            str(year-1): [q_fmt(v) if not df_prev.empty else 'Unavailable' for v in (gross_inside_prev, -vape_deduction_prev, 0, adjusted_inside_prev)]
+        }))
+        st.caption(vape_status_label if year == 2026 or not apples_to_apples else 'No approved normalization rule for this year; unadjusted sales shown.')
+        with st.expander('Sunday source details', expanded=False):
+            st.caption(f'Sunday gross extracted: ${sunday_gross:,.2f} · Sunday vape: ${sunday_vape:,.2f} · Net non-vape: ${sunday_net_deduction:,.2f}')
+            if apples_to_apples and year == 2026:
+                st.caption(f'Sunday PDF coverage: {n-len(q_missing_sundays)} of {n} included weeks.')
+                if q_missing_sundays:
+                    st.write('Missing Sunday dates: ' + ', '.join(pd.Timestamp(d).strftime('%b %d, %Y') for d in q_missing_sundays))
+                else:
+                    st.success('All included Sunday dates found in the PDF.')
+    st.divider()
     st.markdown('#### Quarterly financial overview')
-    c = st.columns(4)
+    c = st.columns(3)
     c[0].metric('Total gross sales', q_fmt(total_sales_curr), q_delta(total_sales_curr,total_sales_prev))
-    c[1].metric('Adjusted inside sales' if apples_to_apples else 'Reported inside sales', q_fmt(adjusted_inside_curr), q_delta(adjusted_inside_curr,adjusted_inside_prev) if q_adjustment_complete else None)
-    c[2].metric('Total labor', q_fmt(total_labor_curr), q_delta(total_labor_curr,total_labor_prev), delta_color='inverse')
-    c[3].metric('Total labor rate', f'{labor_rate_curr:.2f}%' if total_sales_curr else 'Unavailable', f'{labor_rate_curr-labor_rate_prev:+.2f} pp YoY' if q_matched and total_sales_prev else None, delta_color='inverse')
+    c[1].metric('Total labor', q_fmt(total_labor_curr), q_delta(total_labor_curr,total_labor_prev), delta_color='inverse')
+    c[2].metric('Total labor rate', f'{labor_rate_curr:.2f}%' if total_sales_curr else 'Unavailable', f'{labor_rate_curr-labor_rate_prev:+.2f} pp YoY' if q_matched and total_sales_prev else None, delta_color='inverse')
     st.caption('Apples-to-Apples: ' + ('ON' if apples_to_apples else 'OFF') + ' · ' + vape_status_label)
     st.divider()
     st.subheader('Quarterly Bonus Qualification')
@@ -1245,18 +1296,6 @@ with tab1:
             cols[2].metric('Required per remaining week',q_fmt(gap/remaining) if remaining else 'Quarter complete')
             if remaining:
                 st.caption(f'Run-rate projection: ${actual/n*planned:,.2f} (estimate based on available weeks).')
-    with st.expander('Apples-to-Apples reconciliation', expanded=False):
-        st.table(pd.DataFrame({'Adjustment':['Reported inside sales','Less: vape','Less: Sunday sales','Adjusted inside sales','Comparable prior-year inside sales'], 'Amount':[q_fmt(gross_inside_curr),q_fmt(-vape_deduction_curr),q_fmt(-sunday_deduction_to_use),q_fmt(adjusted_inside_curr),q_fmt(adjusted_inside_prev) if q_matched else 'Incomplete']}))
-        st.caption(vape_status_label if year == 2026 or not apples_to_apples else 'No approved normalization rule for this year; unadjusted sales shown.')
-        st.caption(f'Sunday gross extracted: ${sunday_gross:,.2f} · Sunday vape: ${sunday_vape:,.2f} · Net non-vape: ${sunday_net_deduction:,.2f}')
-        st.metric('Normalized YoY growth',f'{pct_inside_change:+.2f}%' if q_matched and adjusted_inside_prev else 'Unavailable')
-        if apples_to_apples and year == 2026:
-            st.caption(f'Sunday PDF coverage: {n-len(q_missing_sundays)} of {n} included weeks.')
-            if q_missing_sundays:
-                with st.expander('Missing Sunday dates'):
-                    st.write(', '.join(pd.Timestamp(d).strftime('%b %d, %Y') for d in q_missing_sundays))
-            else:
-                st.success('All included Sunday dates found in the PDF.')
     with st.expander('Quarterly performance trends', expanded=False):
         trend_options = {'Inside sales':inside_names,'Vape sales':['VAPE SALES'],'Shipping sales':['Total Shipping Sales'],'Labor hours':['Labor Hours Total'],'Average inside ticket':['Avg Ticket order inside'],'Labor / store transaction':['Labor $ / Store Transaction']}
         chosen = st.selectbox('Metric',list(trend_options),key='quarter_trend_metric')
@@ -1683,148 +1722,27 @@ with tab2:
 # Raw weekly records; no changes to quarterly calculations.
 # -------------------------------------------------------------
 with tab3:
-    import html
-    st.subheader('Weekly Sales Data Breakdown')
-    st.caption(f'{quarter} {year} vs {quarter} {year-1} · Reported figures before Apples-to-Apples adjustments.')
-
-    sales_fields = {
-        'Inside Sales': [inside_names[0]],
-        'Shipping Sales': ['Total Shipping Sales'],
-        'Total Sales': ['Total Weekly Sales with out Lottery'],
-        'Vape Sales': ['VAPE SALES'],
-    }
-    payroll_fields = {
-        'Store Payroll': ['Store Payroll 100hrs $2100'],
-        'Shipping Payroll': ['Shipping Payroll'],
-        'Total Labor': ['Total Labor Under'],
-    }
-    all_fields = {**sales_fields, **payroll_fields}
-    view = st.radio('Data view', ['Sales', 'Payroll', 'All metrics'], horizontal=True, key='quarter_weekly_view')
-    fields = sales_fields if view == 'Sales' else payroll_fields if view == 'Payroll' else all_fields
-
-    def breakdown_column(frame, names):
-        normalize = lambda x: re.sub(r'[^a-zA-Z0-9]', '', str(x)).lower()
-        return next((c for n in names for c in frame.columns if normalize(c) == normalize(n)), None)
-
-    def breakdown_data(frame, selected):
-        data = frame[['Date']].copy().sort_values('Date')
-        for label, names in selected.items():
-            col = breakdown_column(frame, names)
-            data[label] = pd.to_numeric(frame[col].apply(weekly_number), errors='coerce') if col is not None else float('nan')
-        return data.reset_index(drop=True)
-
-    def breakdown_table(frame, selected):
-        data = breakdown_data(frame, selected)
-        totals = {'Date': 'TOTAL'}
-        for label, names in selected.items():
-            col = breakdown_column(frame, names)
-            totals[label] = frame[col].apply(clean_numeric_val).sum() if col is not None and data[label].notna().any() else None
-        data['Date'] = data['Date'].dt.strftime('%m/%d/%Y')
-        if not data.empty:
-            data = pd.concat([data, pd.DataFrame([totals])], ignore_index=True)
-        return data.rename(columns={'Date': 'Week Ending'})
-
-    st.markdown('''<style>
-    .lv-weekly-year {background:linear-gradient(135deg,#1e1b4b,#312e81);color:white;padding:12px 16px;border-radius:10px;margin-bottom:10px;}
-    .lv-weekly-year small {color:#c7d2fe;}
-    .lv-weekly-table {width:100%;border-collapse:collapse;font-size:13px;color:#17364a;background:white;}
-    .lv-weekly-table th {background:#194863;color:white;padding:9px;text-align:right;white-space:nowrap;}
-    .lv-weekly-table td {padding:8px 9px;text-align:right;border-bottom:1px solid #d5e0e8;white-space:nowrap;}
-    .lv-weekly-table th:first-child,.lv-weekly-table td:first-child {text-align:left;}
-    </style>''', unsafe_allow_html=True)
-
-    def render_breakdown(frame, report_year):
-        st.markdown(f'<div class="lv-weekly-year"><strong>{quarter} {report_year}</strong><br><small>{len(frame)} weekly records</small></div>', unsafe_allow_html=True)
-        if frame.empty:
-            st.info('No weekly records available.')
-            return
-        data = breakdown_table(frame, fields)
-        def cells(values, tag='td'):
-            return ''.join(f'<{tag}>{html.escape(str(v))}</{tag}>' for v in values)
-        table = '<div style="overflow-x:auto"><table class="lv-weekly-table"><thead><tr>' + cells(data.columns, 'th') + '</tr></thead><tbody>'
-        for i, row in enumerate(data.itertuples(index=False, name=None)):
-            style = 'background:#dceaf3;font-weight:700' if row[0] == 'TOTAL' else ('background:#f3f7fa' if i % 2 == 0 else 'background:#fff')
-            table += f'<tr style="{style}">' + cells([row[0]] + ['—' if pd.isna(v) else f'${v:,.2f}' for v in row[1:]]) + '</tr>'
-        st.markdown(table + '</tbody></table></div>', unsafe_allow_html=True)
-        missing = [label for label in fields if data[label].iloc[:-1].isna().any()]
-        if missing:
-            st.caption('Missing source values: ' + ', '.join(missing) + '. Totals use available data.')
-
+    # Original weekly line items: exact source columns and original totals.
+    # Native Streamlit tables retain interactive sorting and scrolling.
+    st.subheader(f"13-Week Data Points from Weekly KPIs ({year} vs {year-1})")
+    numeric_display = [
+        inside_names[0], 'Total Shipping Sales', 'Total Weekly Sales with out Lottery',
+        'VAPE SALES', r'Store Payroll 100hrs \$2100', 'Shipping Payroll', 'Total Labor Under'
+    ]
     left, right = st.columns(2, gap='medium')
-    with left:
-        render_breakdown(df_curr, year)
-    with right:
-        render_breakdown(df_prev, year-1)
-    if len(df_curr) != len(df_prev) or any(f['Date'].duplicated().any() for f in (df_curr, df_prev)):
-        st.warning('Weekly record counts differ or duplicate dates exist. Review coverage before comparing totals.')
-
-    # Optional analysis, kept collapsed to avoid clutter.
-    with st.expander('Weekly Performance Comparison', expanded=False):
-        available = [label for label, names in all_fields.items() if any(breakdown_column(f, names) is not None for f in (df_curr, df_prev))]
-        if not available:
-            st.info('No supported metrics available.')
-        else:
-            metric = st.selectbox('Metric', available, key='tab3_optional_metric')
-            def week_data(frame, report_year):
-                data = breakdown_data(frame, {metric: all_fields[metric]})
-                # Align Sunday-ending (or other consistent weekday) records by quarter-relative calendar slot.
-                start = pd.Timestamp(year=report_year, month=(int(str(quarter)[-1])-1)*3+1, day=1)
-                data['Week'] = (data['Date'] - start).dt.days // 7 + 1
-                return data.rename(columns={'Date': f'{report_year} Date', metric: str(report_year)})
-            a, b = week_data(df_curr, year), week_data(df_prev, year-1)
-            if a['Week'].duplicated().any() or b['Week'].duplicated().any():
-                st.warning('Duplicate week positions prevent a reliable weekly comparison.')
-            else:
-                comp = a.merge(b, on='Week', how='outer').sort_values('Week')
-                cy, py = str(year), str(year-1)
-                if comp[[cy, py]].dropna(how='all').empty:
-                    st.info('No numeric values available.')
-                else:
-                    st.line_chart(comp.set_index('Week')[[cy, py]], color=['#4f46e5','#94a3b8'], height=280)
-                    comp['Variance ($)'] = comp[cy] - comp[py]
-                    comp['Variance (%)'] = comp['Variance ($)'] / comp[py].abs().replace(0, float('nan'))
-                    for col in [f'{year} Date', f'{year-1} Date']:
-                        comp[col] = comp[col].dt.strftime('%m/%d/%Y')
-                    lower = metric in payroll_fields
-                    def variance_color(v):
-                        if pd.isna(v) or v == 0: return ''
-                        return 'background-color:#dcfce7;color:#166534' if (v < 0 if lower else v > 0) else 'background-color:#fee2e2;color:#991b1b'
-                    styled = comp[['Week', f'{year} Date', f'{year-1} Date', cy, py, 'Variance ($)', 'Variance (%)']].style.format({cy:'${:,.2f}',py:'${:,.2f}','Variance ($)':'${:+,.2f}','Variance (%)':'{:+.2%}'}, na_rep='—')
-                    color_method = styled.map if hasattr(styled, 'map') else styled.applymap
-                    st.dataframe(color_method(variance_color, subset=['Variance ($)','Variance (%)']), use_container_width=True, hide_index=True)
-                    st.caption('Weeks matched by seven-day calendar slots from quarter start. Lower payroll is favorable for cost comparison only.')
-
-    # Export both years, independent of the display filter.
-    def build_breakdown_excel():
-        wb = openpyxl.Workbook()
-        wb.remove(wb.active)
-        for frame, report_year in [(df_curr, year), (df_prev, year-1)]:
-            data = breakdown_table(frame, all_fields)
-            ws = wb.create_sheet(f'{quarter} {report_year}')
-            ws.sheet_view.showGridLines = False
-            ws.freeze_panes = 'B3'
-            ws.append([f'LIQUORS VENTURES, LLC — {quarter} {report_year}'])
-            ws.merge_cells(start_row=1,start_column=1,end_row=1,end_column=len(data.columns))
-            ws['A1'].fill = PatternFill('solid',fgColor='1E1B4B')
-            ws['A1'].font = Font(bold=True,color='FFFFFF',size=14)
-            ws.row_dimensions[1].height = 28
-            ws.append(list(data.columns))
-            for cell in ws[2]:
-                cell.fill = PatternFill('solid',fgColor='194863')
-                cell.font = Font(bold=True,color='FFFFFF')
-            for row in data.itertuples(index=False,name=None):
-                ws.append([None if pd.isna(v) else v for v in row])
-                for cell in ws[ws.max_row]:
-                    total = row[0] == 'TOTAL'
-                    cell.fill = PatternFill('solid',fgColor='DCEAF3' if total else 'F3F7FA' if ws.max_row%2==0 else 'FFFFFF')
-                    cell.font = Font(bold=total,color='17364A')
-                    if cell.column > 1: cell.number_format = '$#,##0.00;($#,##0.00);$0.00'
-            for i in range(1,len(data.columns)+1): ws.column_dimensions[get_column_letter(i)].width = 21
-            ws.append([])
-            ws.append(['Reported weekly KPIs before normalization. Blank cells indicate unavailable data.'])
-            ws.merge_cells(start_row=ws.max_row,start_column=1,end_row=ws.max_row,end_column=len(data.columns))
-        buffer = io.BytesIO()
-        wb.save(buffer)
-        return buffer.getvalue()
-    st.download_button('Download Weekly Breakdown (.xlsx)', data=build_breakdown_excel(), file_name=f'Liquors_Ventures_{quarter}_{year}_Weekly_Breakdown.xlsx', mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', key='tab3_breakdown_download')
-    st.caption('Source: Weekly KPIs. Total Labor is the reported Total Labor Under field; quarterly totals retain the original source-column summation.')
+    for panel, frame, report_year in [(left, df_curr, year), (right, df_prev, year-1)]:
+        with panel:
+            st.markdown(f'<div style="background:linear-gradient(135deg,#1e1b4b,#312e81);color:white;padding:12px 16px;border-radius:10px;margin-bottom:10px"><strong>{quarter} {report_year} Weekly Line Items</strong><br><small style="color:#c7d2fe">{len(frame)} weekly records</small></div>', unsafe_allow_html=True)
+            columns = [c for c in ['Date'] + numeric_display if c in frame.columns]
+            data = frame[columns].copy()
+            data['Date'] = data['Date'].dt.strftime('%Y-%m-%d')
+            totals = {'Date': 'TOTAL'}
+            for col in columns[1:]:
+                data[col] = data[col].apply(clean_numeric_val)
+                totals[col] = float(data[col].sum())
+            data = pd.concat([data, pd.DataFrame([totals])], ignore_index=True)
+            def row_style(row):
+                return ['background-color: #dceaf3; color: #17364a; font-weight: bold' if row['Date'] == 'TOTAL' else ('background-color: #f3f7fa; color: #17364a' if row.name % 2 == 0 else 'background-color: #ffffff; color: #17364a')] * len(row)
+            styled = data.style.apply(row_style, axis=1)
+            st.dataframe(styled, column_config={c: st.column_config.NumberColumn(c, format='dollar') for c in columns[1:]}, width='stretch', hide_index=True, height=min(600, 36 + 35 * len(data)))
+    st.caption('Reported weekly KPIs before Apples-to-Apples adjustments. Click a column header to sort.')
